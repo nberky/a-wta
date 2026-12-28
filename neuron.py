@@ -14,9 +14,10 @@ Biten adımlar:
   3    Refrakter: spike'tan sonra zar refractory ms boyunca donar.
   4    Ateşleme kilidi: iki spike arasında en az min_interval ms geçer.
   5    Uyarıcı iletkenlik ge: gelen spike zarı e_exc voltajına çeker.
+  6    Bastırıcı iletkenlik gi: gelen spike zarı e_inh voltajına çeker.
 
-Sıradaki adımlar:
-  6    Bastırıcı iletkenlik gi
+Nöron A-WTA ve Diehl & Cook testleri için tamam. Eğitim için kalan:
+update_threshold (theta).
 
 Her metodun açıklamasında hangi adımda, ne için değiştiği yazar.
 """
@@ -51,6 +52,8 @@ class ConductanceLIF(LIF):
     dge        : ge'nin her adımda azalan payı, 0 ile 1 arası. Zaman
                  sabitinden hesaplamak için ConductanceLIF.decay kullanılır.
                  Verilmezse 1: spike'ın etkisi tek adım sürer.
+    e_inh      : gi'nin zarı çektiği voltaj (mV). Verilmezse v_rest.
+    dgi        : gi'nin her adımda azalan payı, dge gibi. Verilmezse 1.
     verbose    : False ise birim bilgisi yazılmaz.
 
     Adım 0.5: içi boştu, bütün parametreler LIF'ten geliyordu.
@@ -61,15 +64,20 @@ class ConductanceLIF(LIF):
     Adım 4  : min_interval eklendi. A-WTA'da yalnızca E nöronlarında, 50 ms.
     Adım 5  : ge_in kapısı, e_exc, dge ve decay eklendi. ge_in bağlanmazsa ge
               hep 0'dır ve nöron önceki adımdakiyle birebir aynı çalışır.
+    Adım 6  : gi_in kapısı, e_inh ve dgi eklendi. A-WTA'da gruplar arası
+              rekabet nörona bu kapıdan giriyor.
 
-    Giriş kapıları: a_in (akım, LIF'ten) ve ge_in (uyarıcı iletkenlik).
+    Giriş kapıları: a_in (akım, LIF'ten), ge_in (uyarıcı iletkenlik) ve
+    gi_in (bastırıcı iletkenlik). ge_in ve gi_in'e gelen ağırlıklar ARTI
+    olmalıdır: bastırmanın yönünü ağırlığın işareti değil e_inh belirler.
     """
 
     _units_shown = False
 
     def __init__(self, *, shape, v_rest=0.0, v_reset=None, v=None, vth=10.0,
                  refractory=0.0, min_interval=0.0, dt=None,
-                 e_exc=0.0, dge=1.0, verbose=True, **kwargs):
+                 e_exc=0.0, dge=1.0, e_inh=None, dgi=1.0, verbose=True,
+                 **kwargs):
         if verbose and not ConductanceLIF._units_shown:
             self.print_units()
             ConductanceLIF._units_shown = True
@@ -97,16 +105,28 @@ class ConductanceLIF(LIF):
             init=self._ms_to_steps("min_interval", min_interval, dt))
         self.interval_left = Var(shape=shape, init=0)
         # Adım 5: ikinci giriş kapısı ve uyarıcı iletkenlik.
-        if not 0 <= dge <= 1:
-            raise ValueError(f"dge: 0 ile 1 arasında olmalı, {dge} geldi.")
+        self._check_fraction("dge", dge)
         self.ge_in = InPort(shape=shape)
         self.ge = Var(shape=shape, init=0.0)
         self.e_exc = Var(shape=(1,), init=e_exc)
         self.dge = Var(shape=(1,), init=dge)
+        # Adım 6: üçüncü giriş kapısı ve bastırıcı iletkenlik. e_inh
+        # unutulursa bastırma nöronu uyarmasın diye varsayılanı v_rest.
+        self._check_fraction("dgi", dgi)
+        self.gi_in = InPort(shape=shape)
+        self.gi = Var(shape=shape, init=0.0)
+        self.e_inh = Var(shape=(1,), init=v_rest if e_inh is None else e_inh)
+        self.dgi = Var(shape=(1,), init=dgi)
+
+    @staticmethod
+    def _check_fraction(name, value):
+        """Adım 5, 6: azalma payı 0 ile 1 arasında değilse hata verir."""
+        if not 0 <= value <= 1:
+            raise ValueError(f"{name}: 0 ile 1 arasında olmalı, {value} geldi.")
 
     @staticmethod
     def decay(tau=None, dt=None, method=None):
-        """Zaman sabitini "her adımda azalan pay"a çevirir (du, dv, dge için).
+        """Zaman sabitini "her adımda azalan pay"a çevirir (du, dv, dge, dgi).
 
         tau, dt : ms
         method  : "euler" -> dt / tau             (basit yaklaşım)
@@ -139,9 +159,9 @@ class ConductanceLIF(LIF):
               "                       (refractory ve min_interval için gerekli)\n"
               "  du, dv             : birimsiz, her adımda sızan oran (0 ile 1 arası)\n"
               "  a_in               : mV, gelen girişin zara eklediği miktar\n"
-              "  ge_in              : birimsiz, sızıntıya oranla uyarıcı iletkenlik\n"
-              "  e_exc              : mV, ge'nin zarı çektiği voltaj\n"
-              "  dge                : birimsiz, ge'nin her adımda azalan payı\n"
+              "  ge_in, gi_in       : birimsiz, sızıntıya oranla iletkenlik, hep artı\n"
+              "  e_exc, e_inh       : mV, ge ve gi'nin zarı çektiği voltajlar\n"
+              "  dge, dgi           : birimsiz, ge ve gi'nin her adımda azalan payı\n"
               "                       (ConductanceLIF.decay ms'den hesaplar)")
 
     @staticmethod
@@ -196,17 +216,22 @@ class PyConductanceLIF(AbstractPyLifModelFloat):
     ge: np.ndarray = LavaPyType(np.ndarray, float)
     e_exc: np.ndarray = LavaPyType(np.ndarray, float)
     dge: np.ndarray = LavaPyType(np.ndarray, float)
+    gi_in: PyInPort = LavaPyType(PyInPort.VEC_DENSE, float)
+    gi: np.ndarray = LavaPyType(np.ndarray, float)
+    e_inh: np.ndarray = LavaPyType(np.ndarray, float)
+    dgi: np.ndarray = LavaPyType(np.ndarray, float)
 
     def run_spk(self):
         """Bir zaman adımı. Sıra burada, ayrıntılar metotlarda.
 
         Adım 0.5: sıra kuruldu.
         Adım 5  : ge_in kapısı okunuyor. Bağlı değilse hep 0 gelir.
-        Adım 6  : gi_in kapısı eklenecek.
+        Adım 6  : gi_in kapısı da okunuyor.
         """
         a_in = self.a_in.recv()
         ge_in = self.ge_in.recv()
-        self.receive_input(a_in, ge_in)
+        gi_in = self.gi_in.recv()
+        self.receive_input(a_in, ge_in, gi_in)
         active = self.not_refractory()
         self.update_membrane(active)
         self.decay_conductances()
@@ -218,15 +243,16 @@ class PyConductanceLIF(AbstractPyLifModelFloat):
 
     # ---- Çalışan metotlar ----
 
-    def receive_input(self, a_in, ge_in):
+    def receive_input(self, a_in, ge_in, gi_in):
         """Bana ne geldi? Girişi akıma ve iletkenliğe ekler.
 
         Adım 0.5: saf LIF'in akım hesabı.
         Adım 5  : ge_in'den gelen ge'yi artırıyor. Akım kısmı değişmedi.
-        Adım 6  : gi de burada artacak.
+        Adım 6  : gi_in'den gelen gi'yi artırıyor.
         """
         self.u[:] = self.u * (1 - self.du) + a_in
         self.ge[:] += ge_in
+        self.gi[:] += gi_in
 
     def update_membrane(self, active):
         """Zarım şimdi kaç? Zar hedefe doğru gider, sonra akım eklenir.
@@ -236,10 +262,12 @@ class PyConductanceLIF(AbstractPyLifModelFloat):
         Adım 5  : hedef artık v_rest ile e_exc'in ge'ye göre ortalaması. ge
                   büyüdükçe hedef e_exc'e yaklaşır ve zar oraya hızlanır, ama
                   onu geçemez. ge = 0 iken formül adım 1'dekine iner.
-        Adım 6  : gi de zarı kendi voltajına çekecek.
+        Adım 6  : hedefe gi ile e_inh de katılıyor. Hangi iletkenlik büyükse
+                  zar onun voltajına yaklaşır.
         """
-        total = 1 + self.ge
-        target = (self.v_rest + self.ge * self.e_exc) / total
+        total = 1 + self.ge + self.gi
+        target = (self.v_rest + self.ge * self.e_exc
+                  + self.gi * self.e_inh) / total
         v_new = (target + (self.v - target) * (1 - self.dv) ** total
                  + self.u + self.bias_mant)
         self.v[active] = v_new[active]
@@ -299,9 +327,10 @@ class PyConductanceLIF(AbstractPyLifModelFloat):
         Adım 0.5: boştu.
         Adım 5  : ge her adımda dge kadar azalıyor. Zar güncellendikten sonra
                   çalışır, sıra Brian2'dekiyle aynıdır. Donukken de sürer.
-        Adım 6  : gi de azalacak.
+        Adım 6  : gi de her adımda dgi kadar azalıyor.
         """
         self.ge[:] *= 1 - self.dge
+        self.gi[:] *= 1 - self.dgi
 
     # ---- Henüz boş metotlar ----
 
