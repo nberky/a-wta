@@ -7,8 +7,18 @@ Her nöron Lava'da iki parçadır:
 Kural: verilmeyen özellik yok sayılır. Hiçbir yeni parametre verilmezse
 nöron saf LIF ile birebir aynı çalışır.
 
-Adım 0.5: iskelet.
-Adım 1  : gerçek voltajlar (v_rest, v_reset).
+Biten adımlar:
+  0.5  İskelet: LIF'ten miras, saf LIF ile aynı sonuç.
+  1    Gerçek voltajlar: v_rest ve v_reset.
+  2    Nöron başına eşik: vth tek sayı ya da liste olabilir.
+
+Sıradaki adımlar:
+  3    Refrakter: spike'tan sonra zarın donması
+  4    İki spike arasındaki en kısa süre (A-WTA'da 50 ms)
+  5    Uyarıcı iletkenlik ge ve üstel zar güncellemesi
+  6    Bastırıcı iletkenlik gi
+
+Her metodun açıklamasında hangi adımda, ne için değiştiği yazar.
 """
 import numpy as np
 
@@ -28,12 +38,16 @@ class ConductanceLIF(LIF):
     v_rest  : zarın sızarak döndüğü dinlenme değeri. Verilmezse 0.
     v_reset : spike'tan sonra zarın aldığı değer. Verilmezse v_rest.
     v       : zarın başlangıç değeri. Verilmezse v_rest.
+    vth     : eşik. Tek sayı verilirse bütün nöronlar onu kullanır, liste
+              verilirse her nöron kendi eşiğini. Verilmezse 10 (LIF ile aynı).
 
     Adım 0.5: içi boştu, bütün parametreler LIF'ten geliyordu.
     Adım 1  : v_rest ve v_reset eklendi. Lava'nın LIF'inde ikisi de 0'a sabit.
+    Adım 2  : vth liste olabiliyor. Eğitilmiş ağda her nöronun eşiği farklı.
     """
 
-    def __init__(self, *, shape, v_rest=0.0, v_reset=None, v=None, **kwargs):
+    def __init__(self, *, shape, v_rest=0.0, v_reset=None, v=None, vth=10.0,
+                 **kwargs):
         # Adım 1: v_reset unutulursa zar 0'a dönüp sürekli ateşlemesin diye
         # varsayılanı 0 değil v_rest. İkisi de verilmezse 0, yani saf LIF.
         if v_reset is None:
@@ -43,6 +57,24 @@ class ConductanceLIF(LIF):
         super().__init__(shape=shape, v=v, **kwargs)
         self.v_rest = Var(shape=(1,), init=v_rest)
         self.v_reset = Var(shape=(1,), init=v_reset)
+        # Adım 2: LIF'te vth bütün nöronlar için tek yerdi, artık nöron başına.
+        self.vth = Var(shape=shape, init=self._per_neuron("vth", vth, shape))
+
+    @staticmethod
+    def _per_neuron(name, value, shape):
+        """Tek sayıyı bütün nöronlara yayar, listeyi olduğu gibi alır.
+
+        Adım 2: listenin boyu nöron sayısını tutmazsa hemen hata verir. Yoksa
+        yanlış ağ sessizce çalışır ve nedeni sonradan zor bulunur.
+        """
+        value = np.asarray(value, dtype=float)
+        if value.ndim == 0:
+            return np.full(shape, value)
+        if value.shape != tuple(shape):
+            raise ValueError(
+                f"{name}: tek sayı ya da {tuple(shape)} boyutunda liste "
+                f"bekleniyordu, {value.shape} boyutunda liste geldi.")
+        return value
 
 
 @implements(proc=ConductanceLIF, protocol=LoihiProtocol)
@@ -50,7 +82,7 @@ class ConductanceLIF(LIF):
 @tag("floating_pt")
 class PyConductanceLIF(AbstractPyLifModelFloat):
     s_out: PyOutPort = LavaPyType(PyOutPort.VEC_DENSE, float)
-    vth: float = LavaPyType(float, float)
+    vth: np.ndarray = LavaPyType(np.ndarray, float)
     v_rest: np.ndarray = LavaPyType(np.ndarray, float)
     v_reset: np.ndarray = LavaPyType(np.ndarray, float)
 
@@ -96,7 +128,8 @@ class PyConductanceLIF(AbstractPyLifModelFloat):
         """Eşiği geçtim mi? Spike atan nöronları döndürür.
 
         Adım 0.5: saf LIF, bütün nöronlar için tek eşik.
-        Adım 2  : her nöronun kendi eşiği olabilecek.
+        Adım 2  : kod aynı, ama vth artık nöron başına. Her nöron kendi
+                  eşiğiyle karşılaştırılıyor.
         Adım 4  : son spike'ı çok yakın olan nöron ateşleyemeyecek.
         """
         return self.v > self.vth
