@@ -11,9 +11,9 @@ Biten adımlar:
   0.5  İskelet: LIF'ten miras, saf LIF ile aynı sonuç.
   1    Gerçek voltajlar: v_rest ve v_reset.
   2    Nöron başına eşik: vth tek sayı ya da liste olabilir.
+  3    Refrakter: spike'tan sonra zar refractory ms boyunca donar.
 
 Sıradaki adımlar:
-  3    Refrakter: spike'tan sonra zarın donması
   4    İki spike arasındaki en kısa süre (A-WTA'da 50 ms)
   5    Uyarıcı iletkenlik ge ve üstel zar güncellemesi
   6    Bastırıcı iletkenlik gi
@@ -35,19 +35,30 @@ from lava.proc.lif.process import LIF
 class ConductanceLIF(LIF):
     """LIF'in bütün parametreleri (shape, du, dv, vth, ...) ve şunlar:
 
-    v_rest  : zarın sızarak döndüğü dinlenme değeri. Verilmezse 0.
-    v_reset : spike'tan sonra zarın aldığı değer. Verilmezse v_rest.
-    v       : zarın başlangıç değeri. Verilmezse v_rest.
-    vth     : eşik. Tek sayı verilirse bütün nöronlar onu kullanır, liste
-              verilirse her nöron kendi eşiğini. Verilmezse 10 (LIF ile aynı).
+    v_rest     : dinlenme voltajı (mV). Verilmezse 0.
+    v_reset    : spike'tan sonraki voltaj (mV). Verilmezse v_rest.
+    v          : başlangıç voltajı (mV). Verilmezse v_rest.
+    vth        : eşik (mV). Tek sayı ya da nöron başına liste. Verilmezse 10.
+    refractory : spike'tan sonra zarın donduğu süre (ms). Tek sayı ya da
+                 nöron başına liste. Verilmezse 0, yani donma yok.
+    dt         : bir Lava adımının süresi (ms). refractory verilirse gerekir.
+    verbose    : False ise birim bilgisi yazılmaz.
 
     Adım 0.5: içi boştu, bütün parametreler LIF'ten geliyordu.
     Adım 1  : v_rest ve v_reset eklendi. Lava'nın LIF'inde ikisi de 0'a sabit.
     Adım 2  : vth liste olabiliyor. Eğitilmiş ağda her nöronun eşiği farklı.
+    Adım 3  : refractory ve dt eklendi. A-WTA'da E 5 ms, I 2 ms donuyor.
+              Birim bilgisi ilk nöron yaratılırken bir kez yazılıyor.
     """
 
+    _units_shown = False
+
     def __init__(self, *, shape, v_rest=0.0, v_reset=None, v=None, vth=10.0,
-                 **kwargs):
+                 refractory=0.0, dt=None, verbose=True, **kwargs):
+        if verbose and not ConductanceLIF._units_shown:
+            self.print_units()
+            ConductanceLIF._units_shown = True
+
         # Adım 1: v_reset unutulursa zar 0'a dönüp sürekli ateşlemesin diye
         # varsayılanı 0 değil v_rest. İkisi de verilmezse 0, yani saf LIF.
         if v_reset is None:
@@ -59,6 +70,41 @@ class ConductanceLIF(LIF):
         self.v_reset = Var(shape=(1,), init=v_reset)
         # Adım 2: LIF'te vth bütün nöronlar için tek yerdi, artık nöron başına.
         self.vth = Var(shape=shape, init=self._per_neuron("vth", vth, shape))
+        # Adım 3: donma süresi (adım) ve her nöronun kalan donma adımı.
+        refractory = self._per_neuron("refractory", refractory, shape)
+        self.refractory_steps = Var(
+            shape=shape, init=self._ms_to_steps("refractory", refractory, dt))
+        self.refractory_left = Var(shape=shape, init=0)
+
+    @staticmethod
+    def print_units():
+        """Parametrelerin birimlerini yazar. İstendiğinde elle de çağrılabilir."""
+        print("ConductanceLIF birimleri (bir kez yazılır, verbose=False ile kapanır)\n"
+              "  v_rest, v_reset, v : mV, ondalıklı tek sayı\n"
+              "  vth                : mV, ondalıklı tek sayı ya da nöron başına liste\n"
+              "  refractory         : ms, ondalıklı tek sayı ya da nöron başına liste\n"
+              "  dt                 : ms, bir Lava adımının süresi (refractory için gerekli)\n"
+              "  du, dv             : birimsiz, her adımda sızan oran (0 ile 1 arası)\n"
+              "  a_in               : mV, gelen girişin zara eklediği miktar")
+
+    @staticmethod
+    def _ms_to_steps(name, value_ms, dt):
+        """Nöron başına ms değerlerini Lava adımına çevirir.
+
+        Adım 3: nöron yalnızca adım sayar, ms bilmez. dt'yi tahmin etmiyoruz,
+        tam adıma denk gelmeyen süreyi de sessizce yuvarlamıyoruz.
+        """
+        if not np.any(value_ms):
+            return np.zeros(value_ms.shape, dtype=int)
+        if np.any(value_ms < 0):
+            raise ValueError(f"{name}: süre negatif olamaz.")
+        if dt is None or dt <= 0:
+            raise ValueError(
+                f"{name}: ms'yi adıma çevirmek için dt gerekiyor, örneğin dt=0.5.")
+        steps = np.rint(value_ms / dt)
+        if not np.allclose(steps * dt, value_ms):
+            raise ValueError(f"{name}: süre dt={dt} ms'nin tam katı olmalı.")
+        return steps.astype(int)
 
     @staticmethod
     def _per_neuron(name, value, shape):
@@ -85,6 +131,8 @@ class PyConductanceLIF(AbstractPyLifModelFloat):
     vth: np.ndarray = LavaPyType(np.ndarray, float)
     v_rest: np.ndarray = LavaPyType(np.ndarray, float)
     v_reset: np.ndarray = LavaPyType(np.ndarray, float)
+    refractory_steps: np.ndarray = LavaPyType(np.ndarray, int)
+    refractory_left: np.ndarray = LavaPyType(np.ndarray, int)
 
     def run_spk(self):
         """Bir zaman adımı. Sıra burada, ayrıntılar metotlarda.
@@ -97,7 +145,7 @@ class PyConductanceLIF(AbstractPyLifModelFloat):
         active = self.not_refractory()
         self.update_membrane(active)
         self.decay_conductances()
-        spikes = self.spiking_activation()
+        spikes = self.spiking_activation(active)
         self.reset_voltage(spikes)
         self.start_timers(spikes)
         self.update_threshold(spikes)
@@ -124,15 +172,17 @@ class PyConductanceLIF(AbstractPyLifModelFloat):
                  + self.u + self.bias_mant)
         self.v[active] = v_new[active]
 
-    def spiking_activation(self):
+    def spiking_activation(self, active):
         """Eşiği geçtim mi? Spike atan nöronları döndürür.
 
         Adım 0.5: saf LIF, bütün nöronlar için tek eşik.
         Adım 2  : kod aynı, ama vth artık nöron başına. Her nöron kendi
                   eşiğiyle karşılaştırılıyor.
+        Adım 3  : donmuş nöron ateşleyemez. Eşik reset'ten düşük verilirse
+                  nöron donukken her adımda ateşlerdi.
         Adım 4  : son spike'ı çok yakın olan nöron ateşleyemeyecek.
         """
-        return self.v > self.vth
+        return active & (self.v > self.vth)
 
     def reset_voltage(self, spikes):
         """Ateşledim, nereye döneyim? Spike atanın zarı v_reset olur.
@@ -143,29 +193,34 @@ class PyConductanceLIF(AbstractPyLifModelFloat):
         """
         self.v[spikes] = self.v_reset
 
-    # ---- Henüz boş metotlar ----
-
     def not_refractory(self):
         """Dinlenmede miyim? Zarı güncellenecek nöronları döndürür.
 
-        Adım 0.5: etkisiz, bütün nöronlar aktif.
-        Adım 3  : spike'tan sonra E 5 ms, I 2 ms aktif olmayacak.
+        Adım 0.5: etkisizdi, bütün nöronlar aktifti.
+        Adım 3  : kalan donma adımı 0 olanlar aktif, ötekilerin kalanı 1 azalır.
+                  Yalnızca zar donar, nöron girişi almaya devam eder.
         """
-        return np.ones(self.v.shape, dtype=bool)
+        active = self.refractory_left == 0
+        self.refractory_left[~active] -= 1
+        return active
+
+    def start_timers(self, spikes):
+        """Ne zaman ateşledim? Spike atanların sayaçlarını başlatır.
+
+        Adım 0.5: boştu.
+        Adım 3  : donma sayacı başlıyor. Spike'ın atıldığı adım sayılmaz,
+                  zar ondan SONRAKİ refractory_steps adım boyunca donar.
+        Adım 4  : en kısa süre sayacı da burada başlayacak.
+        """
+        self.refractory_left[spikes] = self.refractory_steps[spikes]
+
+    # ---- Henüz boş metotlar ----
 
     def decay_conductances(self):
         """Önceki girişten ne kaldı?
 
         Adım 0.5: boş.
         Adım 5, 6: ge ve gi her adımda azalacak.
-        """
-        pass
-
-    def start_timers(self, spikes):
-        """Ne zaman ateşledim?
-
-        Adım 0.5: boş.
-        Adım 3, 4: refrakter ve en kısa süre sayaçları başlayacak.
         """
         pass
 
