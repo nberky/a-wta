@@ -13,9 +13,9 @@ Biten adımlar:
   2    Nöron başına eşik: vth tek sayı ya da liste olabilir.
   3    Refrakter: spike'tan sonra zar refractory ms boyunca donar.
   4    Ateşleme kilidi: iki spike arasında en az min_interval ms geçer.
+  5    Uyarıcı iletkenlik ge: gelen spike zarı e_exc voltajına çeker.
 
 Sıradaki adımlar:
-  5    Uyarıcı iletkenlik ge ve üstel zar güncellemesi
   6    Bastırıcı iletkenlik gi
 
 Her metodun açıklamasında hangi adımda, ne için değiştiği yazar.
@@ -23,8 +23,9 @@ Her metodun açıklamasında hangi adımda, ne için değiştiği yazar.
 import numpy as np
 
 from lava.magma.core.decorator import implements, requires, tag
-from lava.magma.core.model.py.ports import PyOutPort
+from lava.magma.core.model.py.ports import PyInPort, PyOutPort
 from lava.magma.core.model.py.type import LavaPyType
+from lava.magma.core.process.ports.ports import InPort
 from lava.magma.core.process.variable import Var
 from lava.magma.core.resources import CPU
 from lava.magma.core.sync.protocols.loihi_protocol import LoihiProtocol
@@ -46,6 +47,10 @@ class ConductanceLIF(LIF):
                  liste. Verilmezse 0, yani kilit yok.
     dt         : bir Lava adımının süresi (ms). refractory ya da min_interval
                  verilirse gerekir.
+    e_exc      : ge'nin zarı çektiği voltaj (mV). Verilmezse 0.
+    dge        : ge'nin her adımda azalan payı, 0 ile 1 arası. Zaman
+                 sabitinden hesaplamak için ConductanceLIF.decay kullanılır.
+                 Verilmezse 1: spike'ın etkisi tek adım sürer.
     verbose    : False ise birim bilgisi yazılmaz.
 
     Adım 0.5: içi boştu, bütün parametreler LIF'ten geliyordu.
@@ -54,13 +59,17 @@ class ConductanceLIF(LIF):
     Adım 3  : refractory ve dt eklendi. A-WTA'da E 5 ms, I 2 ms donuyor.
               Birim bilgisi ilk nöron yaratılırken bir kez yazılıyor.
     Adım 4  : min_interval eklendi. A-WTA'da yalnızca E nöronlarında, 50 ms.
+    Adım 5  : ge_in kapısı, e_exc, dge ve decay eklendi. ge_in bağlanmazsa ge
+              hep 0'dır ve nöron önceki adımdakiyle birebir aynı çalışır.
+
+    Giriş kapıları: a_in (akım, LIF'ten) ve ge_in (uyarıcı iletkenlik).
     """
 
     _units_shown = False
 
     def __init__(self, *, shape, v_rest=0.0, v_reset=None, v=None, vth=10.0,
-                 refractory=0.0, min_interval=0.0, dt=None, verbose=True,
-                 **kwargs):
+                 refractory=0.0, min_interval=0.0, dt=None,
+                 e_exc=0.0, dge=1.0, verbose=True, **kwargs):
         if verbose and not ConductanceLIF._units_shown:
             self.print_units()
             ConductanceLIF._units_shown = True
@@ -87,6 +96,36 @@ class ConductanceLIF(LIF):
             shape=shape,
             init=self._ms_to_steps("min_interval", min_interval, dt))
         self.interval_left = Var(shape=shape, init=0)
+        # Adım 5: ikinci giriş kapısı ve uyarıcı iletkenlik.
+        if not 0 <= dge <= 1:
+            raise ValueError(f"dge: 0 ile 1 arasında olmalı, {dge} geldi.")
+        self.ge_in = InPort(shape=shape)
+        self.ge = Var(shape=shape, init=0.0)
+        self.e_exc = Var(shape=(1,), init=e_exc)
+        self.dge = Var(shape=(1,), init=dge)
+
+    @staticmethod
+    def decay(tau=None, dt=None, method=None):
+        """Zaman sabitini "her adımda azalan pay"a çevirir (du, dv, dge için).
+
+        tau, dt : ms
+        method  : "euler" -> dt / tau             (basit yaklaşım)
+                  "exact" -> 1 - exp(-dt / tau)   (tam çözüm)
+
+        Adım 5: yalnızca nöron kurulurken bir kez çalışır, Lava'ya tek bir
+        sayı gider. Yöntemin varsayılanı bilerek yok: dt tau'ya yakınsa iki
+        sonuç belirgin farklıdır ve ağ hangisiyle eğitildiyse o seçilmelidir.
+        """
+        if tau is None or dt is None or tau <= 0 or dt <= 0:
+            raise ValueError("decay: tau ve dt (ms) verilmeli ve 0'dan büyük olmalı.")
+        if method == "exact":
+            return 1 - np.exp(-dt / tau)
+        if method == "euler":
+            if dt > tau:
+                raise ValueError(
+                    f"decay: euler için dt ({dt}) tau'dan ({tau}) büyük olamaz.")
+            return dt / tau
+        raise ValueError('decay: method "euler" ya da "exact" olmalı.')
 
     @staticmethod
     def print_units():
@@ -99,7 +138,11 @@ class ConductanceLIF(LIF):
               "  dt                 : ms, bir Lava adımının süresi\n"
               "                       (refractory ve min_interval için gerekli)\n"
               "  du, dv             : birimsiz, her adımda sızan oran (0 ile 1 arası)\n"
-              "  a_in               : mV, gelen girişin zara eklediği miktar")
+              "  a_in               : mV, gelen girişin zara eklediği miktar\n"
+              "  ge_in              : birimsiz, sızıntıya oranla uyarıcı iletkenlik\n"
+              "  e_exc              : mV, ge'nin zarı çektiği voltaj\n"
+              "  dge                : birimsiz, ge'nin her adımda azalan payı\n"
+              "                       (ConductanceLIF.decay ms'den hesaplar)")
 
     @staticmethod
     def _ms_to_steps(name, value_ms, dt):
@@ -149,15 +192,21 @@ class PyConductanceLIF(AbstractPyLifModelFloat):
     refractory_left: np.ndarray = LavaPyType(np.ndarray, int)
     interval_steps: np.ndarray = LavaPyType(np.ndarray, int)
     interval_left: np.ndarray = LavaPyType(np.ndarray, int)
+    ge_in: PyInPort = LavaPyType(PyInPort.VEC_DENSE, float)
+    ge: np.ndarray = LavaPyType(np.ndarray, float)
+    e_exc: np.ndarray = LavaPyType(np.ndarray, float)
+    dge: np.ndarray = LavaPyType(np.ndarray, float)
 
     def run_spk(self):
         """Bir zaman adımı. Sıra burada, ayrıntılar metotlarda.
 
         Adım 0.5: sıra kuruldu.
-        Adım 5, 6: ge_in ve gi_in kapılarını okuyan satırlar eklenecek.
+        Adım 5  : ge_in kapısı okunuyor. Bağlı değilse hep 0 gelir.
+        Adım 6  : gi_in kapısı eklenecek.
         """
         a_in = self.a_in.recv()
-        self.receive_input(a_in)
+        ge_in = self.ge_in.recv()
+        self.receive_input(a_in, ge_in)
         active = self.not_refractory()
         self.update_membrane(active)
         self.decay_conductances()
@@ -169,22 +218,29 @@ class PyConductanceLIF(AbstractPyLifModelFloat):
 
     # ---- Çalışan metotlar ----
 
-    def receive_input(self, a_in):
-        """Bana ne geldi? Gelen girişi akıma ekler.
+    def receive_input(self, a_in, ge_in):
+        """Bana ne geldi? Girişi akıma ve iletkenliğe ekler.
 
         Adım 0.5: saf LIF'in akım hesabı.
-        Adım 5, 6: ge ve gi de burada artacak. Akım kısmı değişmeyecek.
+        Adım 5  : ge_in'den gelen ge'yi artırıyor. Akım kısmı değişmedi.
+        Adım 6  : gi de burada artacak.
         """
         self.u[:] = self.u * (1 - self.du) + a_in
+        self.ge[:] += ge_in
 
     def update_membrane(self, active):
-        """Zarım şimdi kaç? Zar v_rest'e doğru sızar, sonra akım eklenir.
+        """Zarım şimdi kaç? Zar hedefe doğru gider, sonra akım eklenir.
 
         Adım 0.5: saf LIF, zar 0'a sızıyordu.
         Adım 1  : zar v_rest'e sızıyor. E için -65, I için -60 mV gerekiyor.
-        Adım 5, 6: ge ve gi zarı kendi voltajlarına çekecek.
+        Adım 5  : hedef artık v_rest ile e_exc'in ge'ye göre ortalaması. ge
+                  büyüdükçe hedef e_exc'e yaklaşır ve zar oraya hızlanır, ama
+                  onu geçemez. ge = 0 iken formül adım 1'dekine iner.
+        Adım 6  : gi de zarı kendi voltajına çekecek.
         """
-        v_new = (self.v_rest + (self.v - self.v_rest) * (1 - self.dv)
+        total = 1 + self.ge
+        target = (self.v_rest + self.ge * self.e_exc) / total
+        v_new = (target + (self.v - target) * (1 - self.dv) ** total
                  + self.u + self.bias_mant)
         self.v[active] = v_new[active]
 
@@ -237,15 +293,17 @@ class PyConductanceLIF(AbstractPyLifModelFloat):
         self.refractory_left[spikes] = self.refractory_steps[spikes]
         self.interval_left[spikes] = self.interval_steps[spikes]
 
-    # ---- Henüz boş metotlar ----
-
     def decay_conductances(self):
-        """Önceki girişten ne kaldı?
+        """Önceki girişten ne kaldı? İletkenlikler azalır.
 
-        Adım 0.5: boş.
-        Adım 5, 6: ge ve gi her adımda azalacak.
+        Adım 0.5: boştu.
+        Adım 5  : ge her adımda dge kadar azalıyor. Zar güncellendikten sonra
+                  çalışır, sıra Brian2'dekiyle aynıdır. Donukken de sürer.
+        Adım 6  : gi de azalacak.
         """
-        pass
+        self.ge[:] *= 1 - self.dge
+
+    # ---- Henüz boş metotlar ----
 
     def update_threshold(self, spikes):
         """Eşiğim değişmeli mi?
