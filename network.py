@@ -10,17 +10,21 @@ Kural neuron.py ile aynı: verilmeyen özellik yok sayılır.
 Dosya okumaz, yalnızca dizileri alır.
 
 Ağ adım 1: bağlantılar ve run.
+Ağ adım 3: open ile art arda görüntü verme, spike_io ile hızlı okuma.
 """
+import os
+import shutil
+import tempfile
+
 import numpy as np
 
 from lava.magma.core.run_conditions import RunSteps
 from lava.magma.core.run_configs import Loihi1SimCfg
 from lava.proc.dense.process import Dense
-from lava.proc.io.sink import RingBuffer as Sink
-from lava.proc.io.source import RingBuffer as Source
 from lava.proc.monitor.process import Monitor
 
 from neuron import ConductanceLIF
+from spike_io import SpikePlayer, SpikeRecorder, shared_table
 
 _decay = ConductanceLIF.decay
 DT = 0.5   # ms
@@ -91,49 +95,45 @@ class WTANetwork:
     # ---- Çalıştırma ----
 
     def run(self, spikes, record_v=False):
-        """Ağı kurar, spikes'ı baştan sona verir ve sonuçları döndürür.
+        """Tek seferlik: ağı kurar, spikes'ı baştan sona verir, kapatır.
 
         spikes   : (giriş sayısı, adım) boyutunda 0/1 dizisi (bkz. inputs.py)
-        record_v : True ise E zarları da kaydedilir
+        record_v : True ise E zarları da kaydedilir. Yavaştır, küçük ağlar için.
 
         Dönen sözlük: exc ve inh (nöron, adım) boyutunda spike'lar, istenirse
         v (nöron, adım). Her çağrı dinlenmeden başlar, önceki çağrıyı hatırlamaz.
+
+        Ağ adım 1: eklendi.
+        Ağ adım 3: içi open'a taşındı, kullanımı değişmedi.
         """
-        spikes = np.asarray(spikes, dtype=float)
-        if spikes.ndim != 2 or spikes.shape[0] != self.n_in:
-            raise ValueError(
-                f"spikes: ({self.n_in}, adım) boyutunda olmalı, {spikes.shape} geldi.")
-        steps, n = spikes.shape[1], self.n_exc
+        spikes = self._check_spikes(spikes)
+        with Session(self, spikes.shape[1], record_v) as session:
+            return session.present(spikes)
 
-        source = Source(data=spikes)
-        exc = ConductanceLIF(shape=(n,), vth=self.vth, verbose=False, **self.exc_params)
-        exc_sink = Sink(shape=(n,), buffer=steps)
-        self._connect(source.s_out, self.weights.T, exc.ge_in)
-        exc.s_out.connect(exc_sink.a_in)
+    def open(self, steps):
+        """Ağı açık tutar, görüntüler art arda verilir:
 
-        inh_sink = None
-        if self.groups is not None:
-            inh = ConductanceLIF(shape=(n,), verbose=False, **self.inh_params)
-            inh_sink = Sink(shape=(n,), buffer=steps)
-            self._connect(exc.s_out, self.exc_inh_matrix(), inh.ge_in)
-            self._connect(inh.s_out, self.inh_exc_matrix(), exc.gi_in)
-            inh.s_out.connect(inh_sink.a_in)
-            if self.w_rec > 0:
-                self._connect(exc.s_out, self.exc_exc_matrix(), exc.ge_in)
+            with ag.open(steps=999) as oturum:
+                s1 = oturum.present(goruntu1)
+                s2 = oturum.present(goruntu2)   # ağ kaldığı yerden devam eder
 
-        if record_v:
-            monitor = Monitor()
-            monitor.probe(exc.v, steps)
+        steps : her sunumun adım sayısı (görüntü + aradaki boşluk)
 
-        exc.run(condition=RunSteps(num_steps=steps),
-                run_cfg=Loihi1SimCfg(select_tag="floating_pt"))
-        result = {"exc": exc_sink.data.get() > 0,
-                  "inh": np.zeros((n, steps), dtype=bool)
-                  if inh_sink is None else inh_sink.data.get() > 0}
-        if record_v:
-            result["v"] = monitor.get_data()[exc.name][exc.v.name].reshape(steps, n).T
-        exc.stop()
-        return result
+        Ağ adım 3: eklendi. Brian2'deki gibi ağ sunumlar arasında sıfırlanmaz.
+        Zar kaydı (record_v) burada yok: Lava'nın Monitor'ü okunduktan sonra ağ
+        yeniden çalıştırılınca takılıyor. Zar gerekirse run kullanılır.
+        """
+        return Session(self, steps)
+
+    def _check_spikes(self, spikes, steps=None):
+        spikes = np.asarray(spikes)
+        if (spikes.ndim != 2 or spikes.shape[0] != self.n_in
+                or (steps is not None and spikes.shape[1] != steps)):
+            raise ValueError(f"spikes: ({self.n_in}, {steps or 'adım'}) boyutunda "
+                             f"olmalı, {spikes.shape} geldi.")
+        if not np.isin(spikes, (0, 1)).all():
+            raise ValueError("spikes: yalnızca 0 ve 1 içermeli.")
+        return spikes
 
     @staticmethod
     def _connect(out_port, matrix, in_port):
@@ -141,3 +141,75 @@ class WTANetwork:
         dense = Dense(weights=matrix)
         out_port.connect(dense.s_in)
         dense.a_out.connect(in_port)
+
+
+class Session:
+    """Çalışır durumda bir ağ. WTANetwork.open ile yaratılır.
+
+    Ağ adım 3: eklendi. Ağın kurulması WTANetwork.run'dan buraya taşındı.
+    record_v yalnızca tek sunumluk run içindir.
+    """
+
+    def __init__(self, net, steps, record_v=False):
+        self.net, self.steps, n = net, steps, net.n_exc
+        self.monitor = self.inh_table = None
+        self.is_open = True
+        self.folder = tempfile.mkdtemp(prefix="wta_")
+
+        self.in_table, path = self._table("in", net.n_in)
+        player = SpikePlayer(path, steps, net.n_in)
+        self.exc = exc = ConductanceLIF(shape=(n,), vth=net.vth, verbose=False,
+                                        **net.exc_params)
+        net._connect(player.s_out, net.weights.T, exc.ge_in)
+        self.exc_table = self._record("exc", exc)
+
+        if net.groups is not None:
+            inh = ConductanceLIF(shape=(n,), verbose=False, **net.inh_params)
+            net._connect(exc.s_out, net.exc_inh_matrix(), inh.ge_in)
+            net._connect(inh.s_out, net.inh_exc_matrix(), exc.gi_in)
+            self.inh_table = self._record("inh", inh)
+            if net.w_rec > 0:
+                net._connect(exc.s_out, net.exc_exc_matrix(), exc.ge_in)
+
+        if record_v:
+            self.monitor = Monitor()
+            self.monitor.probe(exc.v, steps)
+
+    def _table(self, name, n):
+        path = os.path.join(self.folder, name + ".bin")
+        return shared_table(path, self.steps, n), path
+
+    def _record(self, name, neurons):
+        table, path = self._table(name, self.net.n_exc)
+        neurons.s_out.connect(SpikeRecorder(path, self.steps, self.net.n_exc).a_in)
+        return table
+
+    def present(self, spikes):
+        """Bir görüntü sunar. Ağ önceki sunumun bittiği durumdan devam eder."""
+        if not self.is_open:
+            raise RuntimeError("Oturum kapalı, ag.open ile yenisini açın.")
+        self.in_table[:] = self.net._check_spikes(spikes, self.steps).T
+        self.exc.run(condition=RunSteps(num_steps=self.steps),
+                     run_cfg=Loihi1SimCfg(select_tag="floating_pt"))
+        n = self.net.n_exc
+        result = {"exc": self.exc_table.T.astype(bool),
+                  "inh": np.zeros((n, self.steps), dtype=bool)
+                  if self.inh_table is None else self.inh_table.T.astype(bool)}
+        if self.monitor is not None:
+            v = self.monitor.get_data()[self.exc.name][self.exc.v.name]
+            result["v"] = v.reshape(self.steps, n).T
+        return result
+
+    def close(self):
+        """Lava süreçlerini kapatır, ortak dosyaları siler."""
+        if self.is_open:
+            self.is_open = False
+            self.exc.stop()
+            self.in_table = self.exc_table = self.inh_table = None
+            shutil.rmtree(self.folder, ignore_errors=True)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        self.close()
